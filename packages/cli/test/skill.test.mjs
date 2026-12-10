@@ -36,6 +36,32 @@ const cliPath = path.resolve(
   '../bin/knolo.mjs'
 );
 
+// The fake knolo-box is a POSIX script. On Windows the CLI resolves the
+// npm-style .cmd shim, so write one that forwards to the same script. The
+// tests set PATH to the shim directory only, so the wrapper embeds an
+// absolute bash path instead of relying on PATH.
+function bashPath() {
+  if (process.platform !== 'win32') return 'bash';
+  for (const dir of String(process.env.PATH || '').split(path.delimiter)) {
+    const candidate = path.join(dir, 'bash.exe');
+    if (existsSync(candidate)) return candidate;
+  }
+  return 'bash';
+}
+
+function writeBox(binDir, script) {
+  const file = path.join(binDir, 'knolo-box');
+  writeFileSync(file, script);
+  chmodSync(file, 0o755);
+  if (process.platform === 'win32') {
+    writeFileSync(
+      path.join(binDir, 'knolo-box.cmd'),
+      `@"${bashPath()}" "%~dp0knolo-box" %*\r\n`
+    );
+  }
+  return file;
+}
+
 const receiptBody = [
   'Cite the receipt id.',
   'A receipt is an integrity check. It does not mean a claim is proven.',
@@ -799,7 +825,8 @@ test('skill search and info read the public catalog without a token', async () =
       : undefined;
     calls.push({ url: String(url), auth: auth?.[1] });
     const href = String(url);
-    if (href.endsWith('/api/v1/skills')) {
+    const parsed = new URL(href);
+    if (parsed.pathname === '/api/v1/skills') {
       return json(200, {
         skills: [
           {
@@ -859,7 +886,12 @@ test('skill search and info read the public catalog without a token', async () =
   assert.equal(found.skills[0].archiveSha256, undefined);
   assert.match(lines.join('\n'), /acme\/refund-policy/);
   assert.equal(calls[0].auth, undefined);
-  assert.match(calls[0].url, /^https:\/\/hub\.example\.test\/api\/v1\/skills$/);
+  const firstCatalog = new URL(calls[0].url);
+  assert.equal(firstCatalog.origin, 'https://hub.example.test');
+  assert.equal(firstCatalog.pathname, '/api/v1/skills');
+  assert.equal(firstCatalog.searchParams.get('limit'), '100');
+  assert.equal(firstCatalog.searchParams.get('cursor'), null);
+  assert.equal(firstCatalog.searchParams.get('q'), null);
 
   const none = [];
   const empty = await searchSkills('not-in-catalog', {
@@ -951,15 +983,13 @@ test('skill install defaults to ~/.knolo/skills and rebuilds once', async (t) =>
     })}\n`
   );
   mkdirSync(bin);
-  const box = path.join(bin, 'knolo-box');
-  writeFileSync(
-    box,
+  const box = writeBox(
+    bin,
     `#!/bin/sh
 printf '%s\\n' "$*" >> ${JSON.stringify(log)}
 exit 0
 `
   );
-  chmodSync(box, 0o755);
   const warnings = [];
   const installed = await installSkill(undefined, {
     pack: path.join(root, 'pack'),
@@ -1069,15 +1099,13 @@ test('skill install adds the hub skills root before rebuild', async () => {
     })}\n`
   );
   mkdirSync(bin);
-  const box = path.join(bin, 'knolo-box');
-  writeFileSync(
-    box,
+  const box = writeBox(
+    bin,
     `#!/bin/sh
 printf '%s\\n' "$*" >> ${JSON.stringify(log)}
 exit 0
 `
   );
-  chmodSync(box, 0o755);
   await installSkill(undefined, {
     pack: path.join(root, 'pack'),
     env: { HOME: home, PATH: bin },
@@ -1116,9 +1144,7 @@ test('skill install writes the hub skills root as HOME spells it', async () => {
     `${JSON.stringify({ scopes: { skills: { roots: ['/keep-me'] } } })}\n`
   );
   mkdirSync(bin);
-  const box = path.join(bin, 'knolo-box');
-  writeFileSync(box, '#!/bin/sh\nexit 0\n');
-  chmodSync(box, 0o755);
+  const box = writeBox(bin, '#!/bin/sh\nexit 0\n');
   const errors = [];
   const install = (dir) =>
     installSkill(undefined, {

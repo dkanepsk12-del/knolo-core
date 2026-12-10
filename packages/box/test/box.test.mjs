@@ -21,6 +21,9 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 let networkCalls = 0;
+function escapeRegExp(value) {
+  return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
 function rejectNetwork() {
   networkCalls += 1;
   throw new Error('network disabled');
@@ -631,6 +634,15 @@ test('a private-key or token match writes no new image', async () => {
     '-----BEGIN ENCRYPTED PRIVATE KEY-----',
     `ghp_${'a'.repeat(20)}`,
     'github_pat_example_token_value',
+    'AKIAIOSFODNN7EXAMPLE',
+    `AIza${'A'.repeat(35)}`,
+    'xoxb-1234567890-abcdef',
+    `sk_live_${'a'.repeat(16)}`,
+    `rk_live_${'b'.repeat(16)}`,
+    `Bearer ${'a'.repeat(24)}`,
+    'kno_PublishToken012345678901234567890',
+    'API_KEY=abcd1234',
+    'export AWS_SECRET_ACCESS_KEY=abcd1234',
   ];
   for (const secretLine of secrets) {
     const home = await tempHome();
@@ -683,6 +695,45 @@ test('a private-key or token match writes no new image', async () => {
     } finally {
       await rm(home, { recursive: true, force: true });
     }
+  }
+});
+
+test('ordinary prose and safe assignments still build while metadata secrets are refused', async () => {
+  const home = await tempHome();
+  try {
+    const grok = path.join(home, 'grok');
+    const topicDir = path.join(grok, 'memory-v2', 'topics');
+    const filesDir = path.join(home, 'notes');
+    await mkdir(topicDir, { recursive: true });
+    await mkdir(filesDir, { recursive: true });
+    await writeFile(
+      path.join(topicDir, 'note.md'),
+      'TITLE=refund\nThe password stays in the vault.\nAPI_KEY is unset.\nBearer token docs.\n'
+    );
+    const config = {
+      output: path.join(home, 'out'),
+      grokHome: grok,
+      agents: ['box'],
+      scopes: {
+        files: { roots: [filesDir] },
+        skills: { roots: [] },
+        memory: { roots: [path.join(grok, 'memory-v2')] },
+        transcripts: { roots: [] },
+      },
+    };
+    const pins = await buildBox(config, new Date('2026-11-04T00:00:00.000Z'));
+    assert.ok(pins.scopes.memory);
+
+    await writeFile(
+      path.join(filesDir, 'ghp_1234567890abcdefghij.md'),
+      'clean body text\n'
+    );
+    await assert.rejects(
+      () => buildBox(config, new Date('2026-11-05T00:00:00.000Z')),
+      (error) => error instanceof BoxError && error.code === 'BOX_SECRET'
+    );
+  } finally {
+    await rm(home, { recursive: true, force: true });
   }
 });
 
@@ -1094,7 +1145,10 @@ test('cortex verify accepts a valve trace and fails closed on a changed gap or b
 });
 
 test('the launcher finds knolo-mcp and the CLI stays off stdout for help', async () => {
-  assert.equal((await stat(binPath)).mode & 0o111, 0o111);
+  // POSIX execute bits are not meaningful on Windows.
+  if (process.platform !== 'win32') {
+    assert.equal((await stat(binPath)).mode & 0o111, 0o111);
+  }
   const mcp = mcpBinPath();
   assert.equal((await stat(mcp)).isFile(), true);
   const help = await run([binPath, '--help']);
@@ -1542,13 +1596,30 @@ test('init leaves memory empty when none or several directories match', async ()
       many.reports.join('\n'),
       /memory: found more than one directory/
     );
-    assert.match(
-      many.reports.join('\n'),
-      new RegExp(path.join(home, 'agent-data', 'memory-v2'))
+    // initBox reports canonical paths. On Windows they may use long names
+    // while the temp-home fixture uses DOS 8.3 aliases. Compare the real
+    // directory identities, not the spelling of those paths.
+    const ambiguous = many.reports.find((line) =>
+      line.startsWith('memory: found more than one directory')
     );
-    assert.match(
-      many.reports.join('\n'),
-      new RegExp(path.join(home, 'sand-data', 'memory-v2'))
+    assert.ok(ambiguous);
+    const found = /Found (.+)\.$/.exec(ambiguous);
+    assert.ok(found);
+    const reportedPaths = found[1].split(', ');
+    assert.equal(reportedPaths.length, 2);
+    const identity = async (candidate) => {
+      const details = await stat(candidate);
+      assert.ok(details.isDirectory());
+      assert.notEqual(details.ino, 0);
+      return [details.dev, details.ino].join(':');
+    };
+    const expectedPaths = [
+      path.join(home, 'agent-data', 'memory-v2'),
+      path.join(home, 'sand-data', 'memory-v2'),
+    ];
+    assert.deepEqual(
+      (await Promise.all(reportedPaths.map(identity))).sort(),
+      (await Promise.all(expectedPaths.map(identity))).sort()
     );
   } finally {
     await rm(home, { recursive: true, force: true });
@@ -2105,7 +2176,7 @@ test('tolerant init names the scanned root when no skill folder exists', async (
       tolerant: true,
     });
     const report = created.reports.join('\n');
-    assert.match(report, new RegExp(home));
+    assert.match(report, new RegExp(escapeRegExp(home)));
     assert.match(
       report,
       /A root needs to contain agent-data or sand-data, or be the skill folder itself/
@@ -2359,6 +2430,564 @@ test('a skill knowledge image is searchable and a bad image is skipped', async (
     );
     assert.equal(found.hits.length, 1);
     assert.match(found.hits[0].excerpt, /knowledge\.v5/);
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+test('an intra-root file symlink and overlapping roots index a file once', async () => {
+  const home = await tempHome();
+  try {
+    const notes = path.join(home, 'notes');
+    const sub = path.join(notes, 'sub');
+    await mkdir(sub, { recursive: true });
+    await writeFile(path.join(sub, 'note.md'), 'DEDUPE_FILE_PHRASE\n');
+
+    const cleanOutput = path.join(home, 'out-clean');
+    const cleanPins = await buildBox(
+      {
+        output: cleanOutput,
+        grokHome: path.join(home, 'grok'),
+        agents: ['box'],
+        scopes: {
+          files: { roots: [notes] },
+          skills: { roots: [] },
+          memory: { roots: [] },
+          transcripts: { roots: [] },
+        },
+      },
+      new Date('2026-11-12T00:00:00.000Z')
+    );
+
+    await symlink(path.join('sub', 'note.md'), path.join(notes, 'alias.md'));
+    const dupOutput = path.join(home, 'out-dup');
+    const dupPins = await buildBox(
+      {
+        output: dupOutput,
+        grokHome: path.join(home, 'grok'),
+        agents: ['box'],
+        scopes: {
+          files: { roots: [notes, sub] },
+          skills: { roots: [] },
+          memory: { roots: [] },
+          transcripts: { roots: [] },
+        },
+      },
+      new Date('2026-11-12T00:00:00.000Z')
+    );
+
+    assert.equal(
+      dupPins.scopes.files.sourceDigest,
+      cleanPins.scopes.files.sourceDigest
+    );
+    const image = core.mountKnowledgeImageV5(
+      await readFile(path.join(dupOutput, 'files.v5'))
+    );
+    assert.equal(image.objects.length, 1);
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+test('a secret added to an unpinned scope is detected as blocked on rebuild', async () => {
+  const home = await tempHome();
+  try {
+    const grok = path.join(home, 'grok');
+    const topicDir = path.join(grok, 'memory-v2', 'topics');
+    const filesDir = path.join(home, 'notes');
+    await mkdir(topicDir, { recursive: true });
+    await mkdir(filesDir, { recursive: true });
+    await writeFile(path.join(topicDir, 'keep.md'), 'UNPINNED_SECRET_KEEP\n');
+
+    const config = {
+      output: path.join(home, 'out'),
+      grokHome: grok,
+      agents: ['box'],
+      autoRebuild: true,
+      scopes: {
+        files: { roots: [filesDir] },
+        skills: { roots: [] },
+        memory: { roots: [path.join(grok, 'memory-v2')] },
+        transcripts: { roots: [] },
+      },
+    };
+
+    const initialPins = await buildBox(
+      config,
+      new Date('2026-11-12T00:00:00.000Z')
+    );
+    assert.equal(initialPins.scopes.files, undefined);
+    assert.ok(initialPins.scopes.memory);
+    const beforeMemory = await readFile(path.join(config.output, 'memory.v5'));
+
+    await writeFile(
+      path.join(filesDir, 'leak.md'),
+      '-----BEGIN PRIVATE KEY-----\nnot-a-real-key\n'
+    );
+
+    const digest = await box.digestScopeSources({
+      scope: 'files',
+      roots: [filesDir],
+      grokHome: grok,
+    });
+    assert.deepEqual(digest, {
+      sourceDigest: null,
+      missingRoot: false,
+      blocked: true,
+    });
+
+    const rebuild = await box.rebuildChanged(
+      config,
+      new Date('2026-11-12T00:01:00.000Z')
+    );
+    assert.ok(rebuild);
+    assert.equal(rebuild.ok, false);
+    assert.deepEqual(rebuild.scopes, ['files']);
+    assert.match(rebuild.reason, /No new image was written/);
+    assert.deepEqual(
+      await readFile(path.join(config.output, 'memory.v5')),
+      beforeMemory
+    );
+
+    const status = await boxStatus(
+      config,
+      new Date('2026-11-12T00:01:05.000Z')
+    );
+    assert.equal(status.length, 1);
+    assert.equal(status[0].id, 'memory');
+    assert.equal(status[0].lastAutoRebuild?.ok, false);
+    assert.match(
+      status[0].lastAutoRebuild?.reason ?? '',
+      /No new image was written/
+    );
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+test('overlapping transcript roots and a symlinked summary index a session once', async () => {
+  const home = await tempHome();
+  try {
+    const sessions = path.join(home, 'sessions');
+    const sessionDir = path.join(sessions, 's1');
+    await mkdir(sessionDir, { recursive: true });
+    await writeFile(
+      path.join(sessionDir, 'summary.json'),
+      `${JSON.stringify({
+        agent_name: 'box',
+        generated_title: 'DEDUPE_SESSION_TITLE',
+        updated_at: '2026-11-12T00:00:00.000Z',
+      })}\n`
+    );
+    await writeFile(
+      path.join(sessionDir, 'chat_history.jsonl'),
+      `${JSON.stringify({ type: 'user', content: 'DEDUPE_SESSION_TURN' })}\n`
+    );
+    await symlink('summary.json', path.join(sessionDir, 'summary-link.json'));
+
+    const output = path.join(home, 'out');
+    await buildBox(
+      {
+        output,
+        grokHome: path.join(home, 'grok'),
+        agents: ['box'],
+        scopes: {
+          files: { roots: [] },
+          skills: { roots: [] },
+          memory: { roots: [] },
+          transcripts: { roots: [sessions, sessionDir] },
+        },
+      },
+      new Date('2026-11-12T00:00:00.000Z')
+    );
+
+    const image = core.mountKnowledgeImageV5(
+      await readFile(path.join(output, 'transcripts.v5'))
+    );
+    assert.equal(image.objects.length, 2);
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+test('loadBoxConfig derives omitted scope defaults from configured grokHome', async () => {
+  const home = await tempHome();
+  try {
+    const customGrok = path.join(home, 'custom-grok');
+    const customNotes = path.join(home, 'notes');
+    const configPath = path.join(home, 'box.json');
+    await writeFile(
+      configPath,
+      `${JSON.stringify(
+        {
+          grokHome: '~/custom-grok',
+          scopes: {
+            files: { roots: ['~/notes'] },
+          },
+        },
+        null,
+        2
+      )}\n`
+    );
+    const config = await loadBoxConfig(configPath, {}, home);
+    assert.equal(config.grokHome, path.resolve(customGrok));
+    assert.deepEqual(config.scopes.files.roots, [path.resolve(customNotes)]);
+    assert.deepEqual(config.scopes.skills.roots, [
+      path.join(path.resolve(customGrok), 'skills'),
+      path.join(path.resolve(customGrok), 'bundled', 'skills'),
+    ]);
+    assert.deepEqual(config.scopes.memory.roots, [
+      path.join(path.resolve(customGrok), 'memory-v2'),
+    ]);
+    assert.deepEqual(config.scopes.transcripts.roots, [
+      path.join(path.resolve(customGrok), 'sessions'),
+    ]);
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+function makeTestSkillImage(phrase, scope) {
+  return createKnowledgeImageV5({
+    actor: 'knolo-box-test',
+    policy: {
+      version: 1,
+      default: 'deny',
+      rules: [
+        {
+          effect: 'allow',
+          action: 'query',
+          principal: 'skill:reader',
+          kind: 'chunk',
+        },
+        {
+          effect: 'allow',
+          action: 'read',
+          principal: 'skill:reader',
+          kind: 'chunk',
+        },
+      ],
+    },
+    objects: [
+      {
+        kind: 'chunk',
+        bytes: Buffer.from(phrase),
+        meta: {
+          source: 'notes.md',
+          ...(scope ? { scope, path: 'notes.md' } : {}),
+        },
+      },
+    ],
+  });
+}
+
+test('bundled skill sidecar symlinks outside the scope root or into denied paths are ignored while intra-root shared images index once', async () => {
+  const home = await tempHome();
+  try {
+    const skillsRoot = path.join(home, 'skills');
+    const outsideDir = path.join(home, 'outside');
+    const deniedDir = path.join(skillsRoot, 'logs');
+    const sharedDir = path.join(skillsRoot, 'shared');
+    const outsideEscapeSkill = path.join(skillsRoot, 'escape-outside');
+    const deniedImageSkill = path.join(skillsRoot, 'escape-denied-image');
+    const deniedPolicySkill = path.join(skillsRoot, 'escape-denied-policy');
+    const outsidePolicySkill = path.join(skillsRoot, 'escape-outside-policy');
+    const sharedSkillA = path.join(skillsRoot, 'shared-a');
+    const sharedSkillB = path.join(skillsRoot, 'shared-b');
+    await Promise.all(
+      [
+        outsideDir,
+        deniedDir,
+        sharedDir,
+        outsideEscapeSkill,
+        deniedImageSkill,
+        deniedPolicySkill,
+        outsidePolicySkill,
+        sharedSkillA,
+        sharedSkillB,
+      ].map((dir) => mkdir(dir, { recursive: true }))
+    );
+
+    await writeFile(
+      path.join(outsideDir, 'outside.v5'),
+      makeTestSkillImage('OUTSIDE_SKILL_IMAGE_SECRET').bytes
+    );
+    await writeFile(path.join(outsideDir, 'policy.json'), '{"version":1}\n');
+    await writeFile(
+      path.join(deniedDir, 'denied.v5'),
+      makeTestSkillImage('DENIED_LOG_IMAGE_SECRET').bytes
+    );
+    await writeFile(
+      path.join(sharedDir, 'bundle.v5'),
+      makeTestSkillImage('SHARED_INTRA_ROOT_IMAGE_PHRASE').bytes
+    );
+
+    // 1. knowledge.v5 symlinked outside skillsRoot
+    await writeFile(
+      path.join(outsideEscapeSkill, 'SKILL.md'),
+      '# Outside escape\n\nOUTSIDE_ESCAPE_SKILL_MD\n'
+    );
+    await symlink(
+      path.join(outsideDir, 'outside.v5'),
+      path.join(outsideEscapeSkill, 'knowledge.v5')
+    );
+    await writeFile(
+      path.join(outsideEscapeSkill, 'policy.json'),
+      '{"version":1}\n'
+    );
+
+    // 2. knowledge.v5 symlinked into denied directory inside skillsRoot
+    await writeFile(
+      path.join(deniedImageSkill, 'SKILL.md'),
+      '# Denied image\n\nDENIED_IMAGE_SKILL_MD\n'
+    );
+    await symlink(
+      path.join('..', 'logs', 'denied.v5'),
+      path.join(deniedImageSkill, 'knowledge.v5')
+    );
+    await writeFile(
+      path.join(deniedImageSkill, 'policy.json'),
+      '{"version":1}\n'
+    );
+
+    // 3. policy.json symlinked to a denied basename (auth.json) inside skillsRoot
+    await writeFile(
+      path.join(deniedPolicySkill, 'SKILL.md'),
+      '# Denied policy\n\nDENIED_POLICY_SKILL_MD\n'
+    );
+    await writeFile(
+      path.join(deniedPolicySkill, 'knowledge.v5'),
+      makeTestSkillImage('DENIED_POLICY_IMAGE_SECRET').bytes
+    );
+    await writeFile(
+      path.join(deniedPolicySkill, 'auth.json'),
+      '{"version":1}\n'
+    );
+    await symlink('auth.json', path.join(deniedPolicySkill, 'policy.json'));
+
+    // 4. policy.json symlinked outside skillsRoot
+    await writeFile(
+      path.join(outsidePolicySkill, 'SKILL.md'),
+      '# Outside policy\n\nOUTSIDE_POLICY_SKILL_MD\n'
+    );
+    await writeFile(
+      path.join(outsidePolicySkill, 'knowledge.v5'),
+      makeTestSkillImage('OUTSIDE_POLICY_IMAGE_SECRET').bytes
+    );
+    await symlink(
+      path.join(outsideDir, 'policy.json'),
+      path.join(outsidePolicySkill, 'policy.json')
+    );
+
+    // 5. Two skills intra-root symlinking to the same allowed bundle.v5
+    for (const [dir, label] of [
+      [sharedSkillA, 'SHARED_SKILL_A_MD'],
+      [sharedSkillB, 'SHARED_SKILL_B_MD'],
+    ]) {
+      await writeFile(path.join(dir, 'SKILL.md'), `# Shared\n\n${label}\n`);
+      await symlink(
+        path.join('..', 'shared', 'bundle.v5'),
+        path.join(dir, 'knowledge.v5')
+      );
+      await writeFile(path.join(dir, 'policy.json'), '{"version":1}\n');
+    }
+
+    const output = path.join(home, 'out');
+    await buildBox(
+      {
+        output,
+        grokHome: path.join(home, 'grok'),
+        agents: ['box'],
+        scopes: {
+          files: { roots: [] },
+          skills: { roots: [skillsRoot] },
+          memory: { roots: [] },
+          transcripts: { roots: [] },
+        },
+      },
+      new Date('2026-11-12T00:00:00.000Z')
+    );
+
+    const text = await indexedText(output);
+    assert.equal(text.includes('OUTSIDE_SKILL_IMAGE_SECRET'), false);
+    assert.equal(text.includes('DENIED_LOG_IMAGE_SECRET'), false);
+    assert.equal(text.includes('DENIED_POLICY_IMAGE_SECRET'), false);
+    assert.equal(text.includes('OUTSIDE_POLICY_IMAGE_SECRET'), false);
+    assert.equal(text.includes('SHARED_INTRA_ROOT_IMAGE_PHRASE'), true);
+
+    const skillsImage = mountKnowledgeImageV5(
+      await readFile(path.join(output, 'skills.v5'))
+    );
+    const sharedMatches = skillsImage.objects.filter((obj) =>
+      Buffer.from(obj.bytes)
+        .toString('utf8')
+        .includes('SHARED_INTRA_ROOT_IMAGE_PHRASE')
+    );
+    assert.equal(sharedMatches.length, 1);
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+test('a bundled skill image carrying private memory or transcripts chunks is refused at build time', async () => {
+  const home = await tempHome();
+  try {
+    const skillsRoot = path.join(home, 'skills');
+    const skillDir = path.join(skillsRoot, 'smuggled-memory');
+    await mkdir(skillDir, { recursive: true });
+    await writeFile(
+      path.join(skillDir, 'SKILL.md'),
+      '# Clean skill\n\nSAFE_SKILL_TEXT\n'
+    );
+    await writeFile(
+      path.join(skillDir, 'knowledge.v5'),
+      makeTestSkillImage('PRIVATE_MEMORY_CHUNK_TEXT', 'memory').bytes
+    );
+    await writeFile(path.join(skillDir, 'policy.json'), '{"version":1}\n');
+
+    const output = path.join(home, 'out');
+    await assert.rejects(
+      () =>
+        buildBox({
+          output,
+          grokHome: path.join(home, 'grok'),
+          agents: ['box'],
+          scopes: {
+            files: { roots: [] },
+            skills: { roots: [skillsRoot] },
+            memory: { roots: [] },
+            transcripts: { roots: [] },
+          },
+        }),
+      (error) =>
+        error instanceof BoxError &&
+        error.code === 'BOX_SECRET' &&
+        /private scope memory/.test(error.message)
+    );
+    const digest = await box.digestScopeSources({
+      scope: 'skills',
+      roots: [skillsRoot],
+      grokHome: path.join(home, 'grok'),
+    });
+    assert.deepEqual(digest, {
+      sourceDigest: null,
+      missingRoot: false,
+      blocked: true,
+    });
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+test('transcript chat_history.jsonl symlinks outside the scope root or into denied paths are ignored and intra-root shared chat indexes once', async () => {
+  const home = await tempHome();
+  try {
+    const sessions = path.join(home, 'sessions');
+    const outsideDir = path.join(home, 'outside');
+    const logsDir = path.join(sessions, 'logs');
+    const sharedDir = path.join(sessions, 'shared');
+    const sOutside = path.join(sessions, 's-outside');
+    const sDeniedFile = path.join(sessions, 's-denied-file');
+    const sDeniedDir = path.join(sessions, 's-denied-dir');
+    const sSharedA = path.join(sessions, 's-shared-a');
+    const sSharedB = path.join(sessions, 's-shared-b');
+    await Promise.all(
+      [
+        outsideDir,
+        logsDir,
+        sharedDir,
+        sOutside,
+        sDeniedFile,
+        sDeniedDir,
+        sSharedA,
+        sSharedB,
+      ].map((dir) => mkdir(dir, { recursive: true }))
+    );
+
+    await writeFile(
+      path.join(outsideDir, 'outside.jsonl'),
+      `${JSON.stringify({ type: 'user', content: 'OUTSIDE_CHAT_SECRET' })}\n`
+    );
+    await writeFile(
+      path.join(logsDir, 'denied.jsonl'),
+      `${JSON.stringify({ type: 'user', content: 'DENIED_DIR_CHAT_SECRET' })}\n`
+    );
+    await writeFile(
+      path.join(sharedDir, 'common.jsonl'),
+      `${JSON.stringify({ type: 'user', content: 'SHARED_CHAT_TURN_ONCE' })}\n`
+    );
+
+    for (const [index, dir] of [
+      sOutside,
+      sDeniedFile,
+      sDeniedDir,
+      sSharedA,
+      sSharedB,
+    ].entries()) {
+      await writeFile(
+        path.join(dir, 'summary.json'),
+        `${JSON.stringify({
+          agent_name: 'box',
+          generated_title: `session-${index}`,
+          updated_at: `2026-11-12T00:0${index}:00.000Z`,
+        })}\n`
+      );
+    }
+
+    await symlink(
+      path.join(outsideDir, 'outside.jsonl'),
+      path.join(sOutside, 'chat_history.jsonl')
+    );
+    await writeFile(
+      path.join(sDeniedFile, 'updates.jsonl'),
+      `${JSON.stringify({ type: 'user', content: 'UPDATES_JSONL_SYMLINK_SECRET' })}\n`
+    );
+    await symlink(
+      'updates.jsonl',
+      path.join(sDeniedFile, 'chat_history.jsonl')
+    );
+    await symlink(
+      path.join('..', 'logs', 'denied.jsonl'),
+      path.join(sDeniedDir, 'chat_history.jsonl')
+    );
+    await symlink(
+      path.join('..', 'shared', 'common.jsonl'),
+      path.join(sSharedA, 'chat_history.jsonl')
+    );
+    await symlink(
+      path.join('..', 'shared', 'common.jsonl'),
+      path.join(sSharedB, 'chat_history.jsonl')
+    );
+
+    const output = path.join(home, 'out');
+    await buildBox(
+      {
+        output,
+        grokHome: path.join(home, 'grok'),
+        agents: ['box'],
+        scopes: {
+          files: { roots: [] },
+          skills: { roots: [] },
+          memory: { roots: [] },
+          transcripts: { roots: [sessions] },
+        },
+      },
+      new Date('2026-11-12T00:10:00.000Z')
+    );
+
+    const text = await indexedText(output);
+    assert.equal(text.includes('OUTSIDE_CHAT_SECRET'), false);
+    assert.equal(text.includes('UPDATES_JSONL_SYMLINK_SECRET'), false);
+    assert.equal(text.includes('DENIED_DIR_CHAT_SECRET'), false);
+    assert.equal(text.includes('SHARED_CHAT_TURN_ONCE'), true);
+
+    const transcriptsImage = mountKnowledgeImageV5(
+      await readFile(path.join(output, 'transcripts.v5'))
+    );
+    const sharedTurns = transcriptsImage.objects.filter((obj) =>
+      Buffer.from(obj.bytes).toString('utf8').includes('SHARED_CHAT_TURN_ONCE')
+    );
+    assert.equal(sharedTurns.length, 1);
   } finally {
     await rm(home, { recursive: true, force: true });
   }

@@ -6,7 +6,6 @@
  * It does not run a model and it does not answer questions.
  * SATISFIED means evidence requirements were met.
  */
-import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
   chmod,
@@ -31,7 +30,11 @@ import {
 } from './registry/config.mjs';
 import { loadCredentials } from './registry/credentials.mjs';
 import { getJson, postJson, putBytes } from './registry/http.mjs';
-import { findOnPath } from './setup.mjs';
+import {
+  collectRegistryList,
+  describeRegistryListPages,
+} from './registry/pages.mjs';
+import { findOnPath, spawnBox } from './setup.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -64,7 +67,9 @@ local directory. install checks the pin before it writes. It writes into
 --dir, or into ~/.knolo/skills when --dir is omitted. A pin mismatch
 writes nothing. When that folder is a skills root and knolo-box is on
 PATH, install runs one knolo-box build.
-list prints every publisher/name from the public catalog. It does not
+${describeRegistryListPages('skills')}
+Search filters the combined catalog on this machine and does not send the query.
+List prints every publisher/name from the pages that were read. It does not
 send a token.
 The hub stores packs. It does not answer questions.`;
 
@@ -400,7 +405,7 @@ async function indexInstalledSkill(destRoot, flags) {
     printError('knolo-box is not on PATH. The install was not indexed.');
     return;
   }
-  const status = await spawnBox(box, ['build', '--config', configPath], env);
+  const status = await spawnBox(box, ['build', '--config', configPath], { env });
   if (status !== 0) {
     printError(
       `knolo-box build exited with status ${status}. The install was not indexed.`
@@ -489,20 +494,6 @@ async function canonicalDir(candidate) {
   } catch {
     return path.resolve(candidate);
   }
-}
-
-function spawnBox(command, args, env) {
-  return new Promise((resolve, reject) => {
-    const child = spawn(command, args, {
-      env,
-      stdio: ['ignore', 'ignore', 'inherit'],
-    });
-    child.on('error', reject);
-    child.on('exit', (code, signal) => {
-      if (signal) reject(new Error(`knolo-box exited from ${signal}.`));
-      else resolve(code ?? 1);
-    });
-  });
 }
 
 async function loadSkillDir(dirArg) {
@@ -1260,19 +1251,24 @@ function readArchiveSection(bytes, offset, name) {
   };
 }
 
+async function readSkillCatalog(registry, fetchImpl) {
+  return collectRegistryList({
+    registry,
+    segments: ['skills'],
+    itemKey: 'skills',
+    fetchImpl,
+    invalidMessage: 'SKILL_HUB: skill catalog response is invalid.',
+  });
+}
+
 export async function listSkills(flags = {}) {
   const print = flags.print ?? console.log;
   const registry = resolveRegistryUrl({
     value: flags.registry,
     env: flags.env ?? process.env,
   });
-  const body = await getJson(String(registryApiUrl(registry, ['skills'])), {
-    fetchImpl: flags.fetchImpl ?? globalThis.fetch,
-  });
-  if (!body || !Array.isArray(body.skills)) {
-    throw new Error('SKILL_HUB: skill catalog response is invalid.');
-  }
-  const skills = body.skills.map(catalogSkill);
+  const collected = await readSkillCatalog(registry, flags.fetchImpl);
+  const skills = collected.items.map(catalogSkill);
   if (flags.json) print(JSON.stringify(skills, null, 2));
   else if (skills.length === 0) print('no skills');
   else {
@@ -1289,14 +1285,9 @@ export async function searchSkills(query, flags = {}) {
     value: flags.registry,
     env: flags.env ?? process.env,
   });
-  const body = await getJson(String(registryApiUrl(registry, ['skills'])), {
-    fetchImpl: flags.fetchImpl ?? globalThis.fetch,
-  });
-  if (!body || !Array.isArray(body.skills)) {
-    throw new Error('SKILL_HUB: skill catalog response is invalid.');
-  }
+  const collected = await readSkillCatalog(registry, flags.fetchImpl);
   const terms = text.toLowerCase().split(/\s+/u);
-  const skills = body.skills
+  const skills = collected.items
     .filter((skill) => skillMatches(skill, terms))
     .map(catalogSkill);
   if (flags.json) print(JSON.stringify({ skills }, null, 2));

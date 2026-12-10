@@ -1,14 +1,16 @@
 import { createHash, type Hash } from 'node:crypto';
 import { lstat, readdir, readFile, realpath, stat } from 'node:fs/promises';
 import path from 'node:path';
-import { openKnowledgeImageV5 } from '@knolo/core';
+import {
+  matchKnowledgePublishSecretsV5,
+  openKnowledgeImageV5,
+} from '@knolo/core';
 import { citationHeader, sliceText } from './chunk.js';
 import type { BoxConfig, BoxScopeName } from './config.js';
 import { isDeniedPath, isInsideRoot } from './deny.js';
 import {
   chatFileTooLarge,
   FILE_BYTE_CAP,
-  SECRET_PATTERN,
   SESSION_BYTE_CAP,
   SESSION_COUNT_CAP,
   turnTooLarge,
@@ -37,13 +39,18 @@ export type ScopeCorpus = {
 };
 
 const FILE_EXTENSIONS = new Set(['.md', '.mdx', '.txt', '.markdown']);
+const PRIVATE_BUNDLED_SCOPES = new Set(['memory', 'transcripts']);
 const encoder = new TextEncoder();
 
 export async function digestScopeSources(input: {
   scope: BoxScopeName;
   roots: readonly string[];
   grokHome: string;
-}): Promise<{ sourceDigest: string | null; missingRoot: boolean }> {
+}): Promise<{
+  sourceDigest: string | null;
+  missingRoot: boolean;
+  blocked?: boolean;
+}> {
   const scopes: BoxConfig['scopes'] = {
     files: { roots: [] },
     skills: { roots: [] },
@@ -66,6 +73,9 @@ export async function digestScopeSources(input: {
       missingRoot: scopeMissingRoot(input.roots, corpus),
     };
   } catch (error) {
+    if (error instanceof BoxError && error.code === 'BOX_SECRET') {
+      return { sourceDigest: null, missingRoot: false, blocked: true };
+    }
     if (isUnreadableSource(error)) {
       return { sourceDigest: null, missingRoot: true };
     }
@@ -142,6 +152,8 @@ async function collectFiles(
 ): Promise<ScopeCorpus> {
   const skipped: SkippedPath[] = [];
   const files: Array<{ abs: string; source: string; root: string }> = [];
+  const seenFiles = new Set<string>();
+  const seenImages = new Set<string>();
   for (const root of config.scopes[scope].roots) {
     let realRoot: string;
     try {
@@ -157,6 +169,8 @@ async function collectFiles(
     }
     await walk(realRoot, async (abs) => {
       if (!wantedFile(scope, realRoot, abs)) return;
+      if (seenFiles.has(abs)) return;
+      seenFiles.add(abs);
       const info = await stat(abs);
       if (info.size > FILE_BYTE_CAP) {
         skipped.push({
@@ -201,7 +215,8 @@ async function collectFiles(
           file.root,
           config,
           digest,
-          skipped
+          skipped,
+          seenImages
         ))
       );
     }
@@ -219,36 +234,57 @@ async function bundledSkillChunks(
   scopeRoot: string,
   config: BoxConfig,
   digest: Hash,
-  skipped: SkippedPath[]
+  skipped: SkippedPath[],
+  seenImages: Set<string>
 ): Promise<IndexedChunk[]> {
   const dir = path.dirname(skillFile);
-  const imagePath = path.join(dir, 'knowledge.v5');
-  const policyPath = path.join(dir, 'policy.json');
-  let imageInfo;
-  let policyInfo;
-  try {
-    imageInfo = await stat(imagePath);
-    policyInfo = await stat(policyPath);
-  } catch {
-    return [];
-  }
-  if (!imageInfo.isFile() || !policyInfo.isFile()) return [];
-  const imageSource = displayPath(imagePath, config, scopeRoot);
-  if (imageInfo.size > FILE_BYTE_CAP) {
+  const imageFile = await resolveAllowedSidecar(
+    path.join(dir, 'knowledge.v5'),
+    scopeRoot
+  );
+  const policyFile = await resolveAllowedSidecar(
+    path.join(dir, 'policy.json'),
+    scopeRoot
+  );
+  if (!imageFile || !policyFile) return [];
+  if (seenImages.has(imageFile.realPath)) return [];
+  seenImages.add(imageFile.realPath);
+  const imageSource = displayPath(imageFile.realPath, config, scopeRoot);
+  if (imageFile.size > FILE_BYTE_CAP) {
     skipped.push({ path: imageSource, reason: 'too-large' });
     return [];
   }
-  const bytes = await readFile(imagePath);
+  let bytes: Buffer;
+  try {
+    bytes = await readFile(imageFile.realPath);
+  } catch {
+    return [];
+  }
   digest.update(imageSource);
   digest.update('\0');
   digest.update(bytes);
   digest.update('\0');
-  let objects: Array<{ kind: string; bytes: Uint8Array }>;
+  let objects: Array<{
+    kind: string;
+    bytes: Uint8Array;
+    meta?: Record<string, unknown>;
+  }>;
   try {
     objects = openKnowledgeImageV5(bytes).materialize().objects;
   } catch {
     skipped.push({ path: imageSource, reason: 'unreadable-image' });
     return [];
+  }
+  for (const object of objects) {
+    if (object.kind !== 'chunk') continue;
+    const objectScope =
+      typeof object.meta?.scope === 'string' ? object.meta.scope : '';
+    if (PRIVATE_BUNDLED_SCOPES.has(objectScope)) {
+      throw new BoxError(
+        'BOX_SECRET',
+        `Bundled skill image ${imageSource} contains private scope ${objectScope} and cannot be indexed into skills. No new image was written.`
+      );
+    }
   }
   const chunks: IndexedChunk[] = [];
   for (const object of objects) {
@@ -278,6 +314,7 @@ async function collectTranscripts(config: BoxConfig): Promise<ScopeCorpus> {
     root: string;
     updatedAt: string;
   }> = [];
+  const seenSessions = new Set<string>();
   for (const root of config.scopes.transcripts.roots) {
     let realRoot: string;
     try {
@@ -293,9 +330,12 @@ async function collectTranscripts(config: BoxConfig): Promise<ScopeCorpus> {
     }
     await walk(realRoot, async (abs) => {
       if (path.basename(abs) !== 'summary.json') return;
+      const dir = path.dirname(abs);
+      if (seenSessions.has(dir)) return;
+      seenSessions.add(dir);
       const summary = await readSummary(abs);
       found.push({
-        dir: path.dirname(abs),
+        dir,
         root: realRoot,
         updatedAt: summary.updated_at ?? summary.created_at ?? '',
       });
@@ -310,6 +350,7 @@ async function collectTranscripts(config: BoxConfig): Promise<ScopeCorpus> {
   );
   const chunks: IndexedChunk[] = [];
   const digest = createHash('sha256');
+  const seenChats = new Set<string>();
   for (const session of selected) {
     const summaryPath = path.join(session.dir, 'summary.json');
     const summary = await readSummary(summaryPath);
@@ -333,54 +374,59 @@ async function collectTranscripts(config: BoxConfig): Promise<ScopeCorpus> {
         })
       );
     }
-    const chatPath = path.join(session.dir, 'chat_history.jsonl');
-    try {
-      const info = await stat(chatPath);
-      if (chatFileTooLarge(info.size)) {
+    const chatFile = await resolveAllowedSidecar(
+      path.join(session.dir, 'chat_history.jsonl'),
+      session.root
+    );
+    if (chatFile && !seenChats.has(chatFile.realPath)) {
+      seenChats.add(chatFile.realPath);
+      const chatSource = displayPath(chatFile.realPath, config, session.root);
+      if (chatFileTooLarge(chatFile.size)) {
         skipped.push({
-          path: displayPath(chatPath, config, session.root),
+          path: chatSource,
           reason: 'too-large',
         });
       } else {
-        const raw = await readFile(chatPath, 'utf8');
-        let turn = 0;
-        let keptBytes = 0;
-        for (const line of raw.split('\n')) {
-          if (!line.trim()) continue;
-          let row: { type?: unknown; content?: unknown };
-          try {
-            row = JSON.parse(line) as { type?: unknown; content?: unknown };
-          } catch {
-            continue;
+        try {
+          const raw = await readFile(chatFile.realPath, 'utf8');
+          let turn = 0;
+          let keptBytes = 0;
+          for (const line of raw.split('\n')) {
+            if (!line.trim()) continue;
+            let row: { type?: unknown; content?: unknown };
+            try {
+              row = JSON.parse(line) as { type?: unknown; content?: unknown };
+            } catch {
+              continue;
+            }
+            if (row.type !== 'user' && row.type !== 'assistant') continue;
+            turn += 1;
+            const text = textFromContent(row.content).trim();
+            if (!text || turnTooLarge(text)) continue;
+            const size = Buffer.byteLength(text);
+            if (keptBytes + size > SESSION_BYTE_CAP) break;
+            keptBytes += size;
+            const locator = `turn ${turn}`;
+            digest.update(chatSource);
+            digest.update('\0');
+            digest.update(String(turn));
+            digest.update('\0');
+            digest.update(text);
+            digest.update('\0');
+            chunks.push(
+              chunk({
+                source: chatSource,
+                locator,
+                when,
+                agent,
+                body: text,
+              })
+            );
           }
-          if (row.type !== 'user' && row.type !== 'assistant') continue;
-          turn += 1;
-          const text = textFromContent(row.content).trim();
-          if (!text || turnTooLarge(text)) continue;
-          const size = Buffer.byteLength(text);
-          if (keptBytes + size > SESSION_BYTE_CAP) break;
-          keptBytes += size;
-          const chatSource = displayPath(chatPath, config, session.root);
-          const locator = `turn ${turn}`;
-          digest.update(chatSource);
-          digest.update('\0');
-          digest.update(String(turn));
-          digest.update('\0');
-          digest.update(text);
-          digest.update('\0');
-          chunks.push(
-            chunk({
-              source: chatSource,
-              locator,
-              when,
-              agent,
-              body: text,
-            })
-          );
+        } catch {
+          // A session chat file may become unreadable between stat and read.
         }
       }
-    } catch {
-      // A session can have a summary and no chat file.
     }
   }
   return {
@@ -530,6 +576,32 @@ async function walk(
   await descend(root);
 }
 
+async function resolveAllowedSidecar(
+  candidatePath: string,
+  scopeRoot: string
+): Promise<{ realPath: string; size: number } | null> {
+  let realPath: string;
+  try {
+    realPath = await realpath(candidatePath);
+  } catch {
+    return null;
+  }
+  if (
+    !isInsideRoot(scopeRoot, realPath) ||
+    deniedResolvedPath(scopeRoot, realPath)
+  ) {
+    return null;
+  }
+  let info;
+  try {
+    info = await stat(realPath);
+  } catch {
+    return null;
+  }
+  if (!info.isFile()) return null;
+  return { realPath, size: info.size };
+}
+
 function deniedResolvedPath(root: string, target: string): boolean {
   const relative = path.relative(root, target);
   return relative !== '' && isDeniedPath(relative);
@@ -557,10 +629,25 @@ function displayPath(
 
 function assertNoSecrets(chunks: readonly IndexedChunk[]): void {
   for (const chunk of chunks) {
-    if (SECRET_PATTERN.test(chunk.text)) {
+    // Check both chunk text and citation/meta fields so build matches checkKnowledgePublishV5.
+    const candidateText = [
+      chunk.text,
+      chunk.scope,
+      chunk.source,
+      chunk.locator,
+      chunk.when,
+      chunk.agent,
+    ]
+      .filter(
+        (value): value is string =>
+          typeof value === 'string' && value.length > 0
+      )
+      .join('\n');
+    const matched = matchKnowledgePublishSecretsV5(candidateText);
+    if (matched.length > 0) {
       throw new BoxError(
         'BOX_SECRET',
-        'A private-key or token pattern matched indexed text. No new image was written.'
+        `Indexed content matched a publish secret check (${matched.join(', ')}). No new image was written.`
       );
     }
   }
