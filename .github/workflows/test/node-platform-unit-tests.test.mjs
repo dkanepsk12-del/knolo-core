@@ -8,7 +8,7 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const workflow = readFileSync(path.join(here, '../node-platform-unit-tests.yml'), 'utf8');
 
 test('covers Windows and macOS without replacing the existing Linux job', () => {
-  assert.ok(workflow.includes('os: [windows-latest, macos-latest]'));
+  assert.match(workflow, /os: \[windows-latest, macos-latest, macos-15-intel\]/);
   assert.ok(workflow.includes('runs-on: ${{ matrix.os }}'));
   assert.ok(workflow.includes('fail-fast: false'));
   assert.match(workflow, /\n  pull_request:/);
